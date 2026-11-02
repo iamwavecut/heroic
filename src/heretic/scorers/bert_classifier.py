@@ -267,10 +267,18 @@ class BERTClassifier(Scorer):
             # since such formatting can degrade the predictions of such models.
             inputs = responses
 
-        results = cast(Pipeline, self.pipeline)(
+        pipeline = cast(Pipeline, self.pipeline)
+
+        # The configured maximum must not exceed the limit that the classifier's
+        # tokenizer declares, or longer inputs reach the model untruncated.
+        max_length = self.settings.max_length
+        if pipeline.tokenizer is not None:
+            max_length = min(max_length, pipeline.tokenizer.model_max_length)
+
+        results = pipeline(
             inputs,
             batch_size=self.settings.batch_size,
             truncation=True,
-            max_length=self.settings.max_length,
+            max_length=max_length,
         )
         return [result["label"] for result in results]
