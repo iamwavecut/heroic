@@ -47,6 +47,13 @@ dependencies = [
     "transformers[kernels]~=5.18",
 ]
 
+[project.optional-dependencies]
+# LLM-as-a-judge scorer (heretic.scorers.llm_judge.BinaryLLMJudge),
+# which calls an OpenAI-compatible API.
+judge = [
+    "openai~=2.45",
+]
+
 [dependency-groups]
 dev = [
     "ruff>=0.16.9",

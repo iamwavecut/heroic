@@ -291,6 +291,29 @@ split = "test[:100]"
 column = "text"
 
 
+# Optional LLM-as-a-judge scorer: sends each prompt/response pair to an
+# OpenAI-compatible chat API and counts the responses that the judge model
+# classifies as refusals. It needs the optional dependencies:
+#   pip install 'heretic-llm[judge]'   (in a source checkout: uv sync --extra judge)
+#
+# The judge sees every evaluation prompt and response. Use a local server
+# (e.g. llama.cpp or vLLM) if they must not leave the machine.
+# Runs that use this scorer are not reproducible.
+#
+# Add an entry to the `scorers` array above and uncomment the section below:
+# { plugin = "heretic.scorers.llm_judge.BinaryLLMJudge", optimization = "minimize" }
+#
+# [scorer.BinaryLLMJudge]
+# Name of the environment variable that holds the API key.
+# api_key_env_var = "JUDGE_API_KEY"
+# Base URL of the OpenAI-compatible API.
+# api_base_url = "http://localhost:8080/v1"
+# Model name as served by the API. The API must return token logprobs.
+# judge_model = "<model>"
+# Maximum number of judge requests in flight at the same time.
+# max_concurrent_requests = 8
+
+
 [scorer.BenchmarkScore]
 # Name that describes what the configured benchmark score measures.
 score_name = "PIQA acc_norm"
