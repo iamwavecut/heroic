@@ -4,6 +4,7 @@
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from tempfile import TemporaryDirectory
 from typing import Any, TypeAlias, cast
 
 import torch
@@ -28,8 +29,9 @@ from transformers.generation import (
     GenerateDecoderOnlyOutput,
 )
 
-from .config import QuantizationMethod, Settings
+from .config import ExportStrategy, QuantizationMethod, Settings
 from .system import empty_cache
+from .tensor_check import check_tensors, tensor_shapes
 from .utils import Prompt, batchify, format_exception, print
 
 
@@ -166,6 +168,7 @@ class Model:
     # Set for multimodal models, None for text-only ones.
     processor: ProcessorMixin | None
     peft_config: LoraConfig
+    source_shapes: dict[str, list[int]]
     dtype: torch.dtype
     # Whether the model's chat template accepts a system role (see __init__).
     supports_system_role: bool
@@ -290,6 +293,28 @@ class Model:
             raise Exception("Failed to load model with all configured dtypes.")
 
         check_model_resident(self.model)
+
+        # A PEFT adapter source has no model weights to compare a save against.
+        self.source_shapes = (
+            {}
+            if self.model._hf_peft_config_loaded
+            else tensor_shapes(settings.model, **self.revision_kwargs)
+        )
+
+        # A quantized model saves bitsandbytes tensors that the source checkpoint lacks.
+        if (
+            settings.preflight_check
+            and self.source_shapes
+            and settings.evaluate_model is None  # evaluation runs never save
+            and settings.quantization == QuantizationMethod.NONE
+            and settings.export_strategy != ExportStrategy.ADAPTER  # no merged save
+        ):
+            try:
+                with TemporaryDirectory(dir=".", prefix="heretic-preflight-") as path:
+                    self.model.save_pretrained(path)
+                    check_tensors(self.source_shapes, path)
+            except Exception as error:
+                print(f"* Preflight save failed: {error}", markup=False)
 
         print(f"* Transformer model with [bold]{len(self.get_layers())}[/] layers")
 

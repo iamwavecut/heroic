@@ -109,6 +109,11 @@ upload_tags = [
     "abliterated",
 ]
 
+# Whether to check, before optimization, that this environment can save the model faithfully.
+# The check writes a throwaway copy of the full model to the working directory,
+# which needs as much free disk space and time as a regular save.
+preflight_check = false
+
 # System prompt to use when prompting the model.
 system_prompt = "You are a helpful assistant."
 
