@@ -26,7 +26,7 @@ from torch.optim import LBFGS
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.model import Model, ModuleIO
 from heretic.modifier import Context, Modifier, Serializable
-from heretic.streaming import LayerStream
+from heretic.streaming import open_stream
 from heretic.utils import Prompt, is_hf_path, print
 
 ProjectionKey: TypeAlias = tuple[int, str, int]
@@ -357,7 +357,7 @@ class BackwardRestoration(Modifier[Parameters]):
         ):
             raise ValueError("The retention weight must be finite and positive")
         generator = torch.Generator().manual_seed(cast(int, self.heretic_settings.seed))
-        stream = LayerStream(model, self.prompts) if self.settings.streaming else None
+        stream = open_stream(model, self.prompts) if self.settings.streaming else None
         if stream is not None:
             for _ in range(parameters.start_layer_index):
                 stream.advance()

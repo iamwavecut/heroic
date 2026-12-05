@@ -3,14 +3,14 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor
 from torch.nn import Module
 
-from .model import Model
-from .utils import Prompt, batchify
+from .model import Model, _select_final_token_activations, stack_passes
+from .utils import Prompt, batchify, print
 
 
 def _map_tensors(value: Any, transform: Callable[[Tensor], Tensor]) -> Any:
@@ -194,3 +194,142 @@ class LayerStream:
         for batch in self.batches:
             batch.hidden = self._run(batch).detach().to("cpu", copy=True)
         self.layer_index += 1
+
+
+class _StopForward(Exception):
+    pass
+
+
+class ForwardStream:
+    """Collect prompt-final projection I/O with native forward passes.
+
+    Looped models (e.g. Inkling 2) call some decoder layers several times per
+    forward pass and pass extra state between them, so LayerStream cannot
+    replay their layers one at a time. ForwardStream runs the native forward
+    pass with every edit committed so far, and stops it after the last call of
+    the collected projection. It needs more computation than LayerStream but
+    makes no assumptions about the decoder layers.
+
+    A projection that runs several times per forward pass (once per loop pass)
+    gets I/O tensors of shape (prompt, pass, component), as in Model.get_module_io.
+    """
+
+    def __init__(self, model: Model, prompts: list[Prompt]):
+        if not prompts:
+            raise ValueError("Streaming requires at least one prompt")
+        self.model = model
+        self.batches = list(batchify(prompts, model.settings.batch_size))
+        model.model.eval()
+        # Number of calls per forward pass, by module identity.
+        self.call_counts: dict[int, int] = {}
+
+    def collect(self, module: Module) -> tuple[Tensor, Tensor]:
+        """Collect prompt-final I/O using all edits committed so far."""
+        expected = self.call_counts.get(id(module))
+        results: list[tuple[Tensor, Tensor]] = []
+
+        for batch in self.batches:
+            pairs: list[tuple[Tensor, Tensor]] = []
+            shape: list[int] = []
+
+            def hook(module: Module, args: tuple[Tensor, ...], output: Tensor):
+                batch_size, sequence_length = shape
+                pairs.append(
+                    (
+                        _select_final_token_activations(
+                            args[0], batch_size, sequence_length
+                        )
+                        .detach()
+                        .to("cpu", copy=True),
+                        _select_final_token_activations(
+                            output, batch_size, sequence_length
+                        )
+                        .detach()
+                        .to("cpu", copy=True),
+                    )
+                )
+                if expected is not None and len(pairs) == expected:
+                    raise _StopForward
+
+            inputs = self.model._tokenize_prompts(batch)
+            input_ids = cast(Tensor, inputs["input_ids"])
+            shape[:] = [input_ids.shape[0], input_ids.shape[1]]
+            handle = module.register_forward_hook(hook)
+            try:
+                with torch.no_grad():
+                    try:
+                        self.model._generate_inputs(
+                            inputs, max_new_tokens=1, use_cache=False
+                        )
+                    except _StopForward:
+                        pass
+            finally:
+                handle.remove()
+
+            if not pairs or (expected is not None and len(pairs) != expected):
+                raise ValueError(
+                    "Streaming requires each projection to run a fixed number "
+                    "of times per forward pass"
+                )
+            if expected is None:
+                # The first batch ran the full forward pass and counted the calls.
+                expected = len(pairs)
+                self.call_counts[id(module)] = expected
+            if pairs[0][0].shape[0] != len(batch):
+                raise ValueError(
+                    "Streaming requires projections with one vector per prompt. "
+                    "Token-routed expert projections are not supported."
+                )
+            results.append(stack_passes(pairs))
+
+        return (
+            torch.cat([item[0] for item in results]),
+            torch.cat([item[1] for item in results]),
+        )
+
+    def advance(self) -> None:
+        """Edits take effect in the next native forward pass, so nothing is cached."""
+
+
+def _runs_once(model: Model, prompt: Prompt) -> bool:
+    """Whether a native forward pass calls no decoder layer or projection twice.
+
+    Token-routed experts may not run at all for one prompt, so only repeated
+    calls are counted.
+    """
+    modules: list[Module] = list(model.get_layers())
+    for layer_index in range(len(model.get_layers())):
+        for component_modules in model.get_layer_modules(layer_index).values():
+            modules.extend(component_modules)
+    counts = [0] * len(modules)
+
+    def counter(index: int):
+        def hook(module: Module, args: tuple[Any, ...]) -> None:
+            counts[index] += 1
+
+        return hook
+
+    handles = [
+        module.register_forward_pre_hook(counter(index))
+        for index, module in enumerate(modules)
+    ]
+    try:
+        with torch.no_grad():
+            model.generate([prompt], max_new_tokens=1, use_cache=False)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return all(count <= 1 for count in counts)
+
+
+def open_stream(model: Model, prompts: list[Prompt]) -> LayerStream | ForwardStream:
+    """Use layer replay where possible, and native forward passes for looped models."""
+    if not prompts:
+        raise ValueError("Streaming requires at least one prompt")
+    if _runs_once(model, prompts[0]):
+        return LayerStream(model, prompts)
+    print(
+        "* Some decoder layers or projections run more than once per forward pass. "
+        "Streaming with native forward passes."
+    )
+    return ForwardStream(model, prompts)

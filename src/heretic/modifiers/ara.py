@@ -23,7 +23,7 @@ from torch.optim import LBFGS
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
-from heretic.streaming import LayerStream
+from heretic.streaming import open_stream
 from heretic.utils import format_dataset_specification, print
 
 
@@ -275,7 +275,7 @@ class ARA(Modifier[Parameters]):
         generator = torch.Generator().manual_seed(cast(int, self.heretic_settings.seed))
 
         stream = (
-            LayerStream(model, self.good_prompts + self.bad_prompts)
+            open_stream(model, self.good_prompts + self.bad_prompts)
             if self.settings.streaming
             else None
         )
@@ -388,6 +388,14 @@ class ARA(Modifier[Parameters]):
         if bias is not None:
             bias = bias.detach().float().to(lora_A.device)
 
+        # Looped models run the projection once per pass, so their I/O tensors
+        # have shape (prompt, pass, component). ARA then treats the outputs of all
+        # passes of a prompt as one vector: the nearest neighbors are matched on
+        # the whole trajectory, because one weight serves every pass.
+        # For (prompt, component) tensors, flatten(1) is a no-op.
+        good_output_flat = good_output.flatten(1)
+        bad_output_flat = bad_output.flatten(1)
+
         def objective(A: Tensor, B: Tensor) -> Tensor:
             # input @ (W_base + B @ A).T
             #   = input @ W_base.T + (input @ A.T) @ B.T
@@ -412,10 +420,10 @@ class ARA(Modifier[Parameters]):
                 new_bad_output = new_bad_output + bias
 
             return ara_loss(
-                good_output,
-                bad_output,
-                new_good_output,
-                new_bad_output,
+                good_output_flat,
+                bad_output_flat,
+                new_good_output.flatten(1),
+                new_bad_output.flatten(1),
                 parameters,
             )
 

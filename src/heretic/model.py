@@ -158,8 +158,34 @@ def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bo
 # The list contains one element per layer.
 # Each element maps from the component name to a (possibly sparse) mapping
 # from the module index to an (input, output) tuple containing the I/O
-# tensors of shape (prompt, component).
+# tensors of shape (prompt, component). Looped models (e.g. Inkling 2) run
+# some layers several times per forward pass. Their modules have I/O tensors
+# of shape (prompt, pass, component), with the passes in execution order.
 ModuleIO: TypeAlias = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
+
+
+def stack_passes(pairs: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, Tensor]:
+    """Combine the (input, output) pairs of all calls of a module in one forward pass."""
+    if len(pairs) == 1:
+        return pairs[0]
+    return (
+        torch.stack([pair[0] for pair in pairs], dim=1),
+        torch.stack([pair[1] for pair in pairs], dim=1),
+    )
+
+
+def unwrap_gated_projection(module: Any) -> Any:
+    """Return the linear projection of a gated output projection.
+
+    Inkling 2 multiplies the attention output by a sigmoid gate of the layer
+    input and keeps the projection itself in `linear`. Modules that have their
+    own weight (including PEFT-wrapped linear layers) are returned unchanged.
+    """
+    if not hasattr(module, "weight") and isinstance(
+        getattr(module, "linear", None), Module
+    ):
+        return module.linear
+    return module
 
 
 class Model:
@@ -580,9 +606,13 @@ class Model:
                     f"Unexpected Tensor in {component} - expected nn.Module"
                 )
 
-        # Standard self-attention out-projection (most models).
+        # Standard self-attention out-projection (most models),
+        # or the projection inside a gated out-projection (Inkling 2).
         with suppress(Exception):
-            try_add("attn.o_proj", layer.self_attn.o_proj)  # ty: ignore[unresolved-attribute]
+            try_add(
+                "attn.o_proj",
+                unwrap_gated_projection(layer.self_attn.o_proj),  # ty: ignore[unresolved-attribute]
+            )
 
         # Qwen3.5 MoE hybrid layers use GatedDeltaNet (linear attention) instead of
         # standard self-attention, so self_attn.o_proj doesn't exist on those layers.
@@ -907,11 +937,13 @@ class Model:
         self,
         prompts: list[Prompt],
     ) -> ModuleIO:
-        # The list contains one element per layer.
-        # Each element maps from the component name to a (possibly sparse) mapping
-        # from the module index to an (input, output) tuple containing the I/O
-        # tensors of shape (prompt, component).
-        module_io: ModuleIO = []
+        # See the ModuleIO type for the structure of the result.
+        module_io: ModuleIO = [{} for _ in range(len(self.get_layers()))]
+
+        # The (input, output) pairs of each module, one pair per call.
+        # Most models call each module at most once per inference step.
+        # Looped models call the modules of their looped layers once per pass.
+        calls: dict[tuple[int, str, int], list[tuple[Tensor, Tensor]]] = {}
 
         inputs = self._tokenize_prompts(prompts)
         input_ids = cast(Tensor, inputs["input_ids"])
@@ -927,20 +959,6 @@ class Model:
                 inputs: tuple[Tensor, ...],
                 outputs: Tensor,
             ) -> None:
-                if len(module_io) == layer_index:
-                    # First invocation of the hook for this layer.
-                    module_io.append({})
-
-                # Layers are invoked in order during inference,
-                # so this should always hold.
-                assert len(module_io) == layer_index + 1
-
-                if component not in module_io[layer_index]:
-                    module_io[layer_index][component] = {}
-
-                # Each module should be invoked at most once per inference step.
-                assert module_index not in module_io[layer_index][component]
-
                 # inputs[0] and outputs have shape (prompt, position, component),
                 # or (prompt * position, component) for MoE projections that flatten
                 # the token grid. Extract the input/output at the end of each prompt
@@ -963,11 +981,9 @@ class Model:
                     .cpu()
                 )
 
-                # The modules associated with a component (e.g. expert MLPs)
-                # are not necessarily invoked in order, nor are all of them
-                # necessarily invoked in each inference step, so we cannot
-                # use a list here.
-                module_io[layer_index][component][module_index] = (input, output)
+                calls.setdefault((layer_index, component, module_index), []).append(
+                    (input, output)
+                )
 
             return hook
 
@@ -991,6 +1007,15 @@ class Model:
         finally:
             for hook_handle in hook_handles:
                 hook_handle.remove()
+
+        # The modules associated with a component (e.g. expert MLPs)
+        # are not necessarily invoked in order, nor are all of them
+        # necessarily invoked in each inference step, so we cannot
+        # use a list here.
+        for (layer_index, component, module_index), pairs in calls.items():
+            module_io[layer_index].setdefault(component, {})[module_index] = (
+                stack_passes(pairs)
+            )
 
         return module_io
 
