@@ -66,6 +66,11 @@ chain_of_thought_blocks = [
         "[THINK]",
         "[/THINK]",
     ],
+    # Inkling 2.
+    [
+        "<|message_model|><|content_thinking|>",
+        "<|end_message|><|message_model|><|content_text|>",
+    ],
 ]
 
 # Whether to print additional information that can help with debugging.

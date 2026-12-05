@@ -364,6 +364,11 @@ class Settings(BaseSettings):
                 "[THINK]",
                 "[/THINK]",
             ),
+            # Inkling 2.
+            (
+                "<|message_model|><|content_thinking|>",
+                "<|end_message|><|message_model|><|content_text|>",
+            ),
         ],
         description=(
             "List of pairs of the form (cot_initializer, cot_finalizer) used to skip "

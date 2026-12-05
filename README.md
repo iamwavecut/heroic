@@ -5,6 +5,14 @@ Heroic is a fork of [p-e-w/heretic](https://github.com/p-e-w/heretic).
 This README is a placeholder. For the documentation of the original project, see [README.upstream.md](README.upstream.md).
 
 
+## Looped models
+
+Some models (e.g. Inkling 2) run a range of their decoder layers several times
+per forward pass, with one set of weights. Heretic edits such a projection once
+and fits it on the inputs and outputs of all passes. ARA matches nearest
+neighbors on the concatenated outputs of the passes of each prompt.
+
+
 ## Experimental features
 
 The following features are opt-in and under evaluation.
@@ -15,9 +23,12 @@ Set `streaming = true` in `[modifier.ARA]` to fit each projection using inputs
 that include earlier edits, refreshing MLP inputs after attention edits. Heretic
 replays each edited layer over the full prompt sequence, keeping one sequence
 boundary per batch on CPU. This uses additional computation and CPU memory.
-The default is `streaming = false`. Streaming requires stateless decoder layers
-with dense, batch-first projections and does not support token-routed experts
-or layers offloaded to disk.
+The default is `streaming = false`. Streaming requires dense, batch-first
+projections and does not support token-routed experts or layers offloaded to
+disk. Looped models (e.g. Inkling 2), whose decoder layers run more than once
+per forward pass, cannot be replayed one layer at a time. For them, Heretic
+collects each projection's inputs with a native forward pass over all prompts
+that stops after the projection's last call. This needs more computation.
 
 
 ### Backward restoration
