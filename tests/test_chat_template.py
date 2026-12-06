@@ -2,13 +2,21 @@
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
 import unittest
+from datetime import datetime
+from types import SimpleNamespace
 
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import PreTrainedTokenizerFast
 
-from heretic.model import Model, chat_template_supports_system_role
+from heretic.config import Settings
+from heretic.model import (
+    Model,
+    chat_template_supports_system_role,
+    fixed_template_date,
+)
+from heretic.utils import Prompt
 
 # A template that rejects the system role the way Gemma 2's does.
 GEMMA_STYLE_TEMPLATE = (
@@ -129,3 +137,43 @@ class ApplySystemRoleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# A template that inserts the current date, like gpt-oss's.
+DATE_TEMPLATE = (
+    "Today: {{ strftime_now('%Y-%m-%d') }}\n"
+    "{% for message in messages %}{{ message['content'] }}\n{% endfor %}"
+)
+
+
+class FixedTemplateDateTests(unittest.TestCase):
+    def test_templates_render_the_fixed_date(self) -> None:
+        tokenizer = _tokenizer(DATE_TEMPLATE)
+        messages = [{"role": "user", "content": "hello"}]
+        with fixed_template_date():
+            rendered = tokenizer.apply_chat_template(messages, tokenize=False)
+        self.assertEqual(rendered, "Today: 2026-01-01\nhello\n")
+        # The real clock is back after the context.
+        today = datetime.now().strftime("%Y-%m-%d")
+        rendered = tokenizer.apply_chat_template(messages, tokenize=False)
+        self.assertEqual(rendered, f"Today: {today}\nhello\n")
+
+    def test_tokenize_prompts_uses_the_fixed_date(self) -> None:
+        tokenizer = _tokenizer(DATE_TEMPLATE)
+        rendered: list[list[str]] = []
+
+        class Recorder:
+            def apply_chat_template(self, *args, **kwargs):
+                return tokenizer.apply_chat_template(*args, **kwargs)
+
+            def __call__(self, texts, **kwargs):
+                rendered.append(texts)
+                return SimpleNamespace(to=lambda device: None)
+
+        model = Model.__new__(Model)
+        model.tokenizer = Recorder()  # ty: ignore[invalid-assignment]
+        model.supports_system_role = True
+        model.settings = Settings.model_construct(response_prefix="")
+        model.model = SimpleNamespace(device="cpu")
+        model._tokenize_prompts([Prompt(system="sys", user="hello")])
+        self.assertEqual(rendered, [["Today: 2026-01-01\nsys\nhello\n"]])
